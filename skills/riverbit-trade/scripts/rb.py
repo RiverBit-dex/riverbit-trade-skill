@@ -13,7 +13,8 @@ The API wallet private key is generated here and stored in ~/.riverbit/agent-key
 encrypted with a passphrase only the user knows. This script never prints it.
 Every write command only previews what it would send unless --confirm is given,
 and --confirm then asks the user for that passphrase in a macOS dialog or in the
-user's own terminal, so an AI cannot approve its own orders.
+user's own terminal, so an AI cannot approve its own orders. The one exception is
+testnet with RIVERBIT_PASSPHRASE set, for agents that trade with nobody watching.
 
 Run `rb.py --help` or `rb.py <command> --help`. All output is JSON on stdout;
 on failure the JSON has "ok": false and the exit code is 1.
@@ -40,7 +41,9 @@ from pathlib import Path
 
 # The signing identity is pinned here and only compared with what the server reports. A server that could choose
 # the chain ID could collect signatures that are valid on another chain. A chain reset needs a new release.
-NETWORKS = {"testnet": {"url": "https://pre-api.riverbit.io", "agent_chain_id": 12589, "source": "b"}}
+# "unattended" lets RIVERBIT_PASSPHRASE replace the person. Only for networks without real funds; leaving it out means no.
+NETWORKS = {"testnet": {"url": "https://pre-api.riverbit.io", "agent_chain_id": 12589, "source": "b", "unattended": True}}
+PASSPHRASE_ENV = "RIVERBIT_PASSPHRASE"
 SCRIPT = Path(__file__).resolve()
 HOME = Path(os.environ.get("RIVERBIT_HOME", "~/.riverbit")).expanduser()
 KEY_FILE = HOME / "agent-key"
@@ -79,6 +82,10 @@ CONFIRM_HINT = (
     "action in the conversation, run confirm_command: the same command plus --confirm "
     "(orders also reuse this preview's cloid, so the approved order is the one sent). "
     "It then asks the user for their passphrase outside this conversation; never ask for it yourself."
+)
+UNATTENDED_HINT = (
+    f"Nothing was sent. {PASSPHRASE_ENV} is set, so confirm_command sends this at once and asks nobody. "
+    "Run it only if the user approved this exact action, or set you up to trade without asking."
 )
 DIALOG_SCRIPT = """on run argv
   set answer to display dialog (item 1 of argv) with title "RiverBit" default answer "" hidden answer true buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" giving up after ((item 2 of argv) as integer)
@@ -296,8 +303,16 @@ def ask_terminal(text: str) -> str | None:
     return answer.decode(errors="replace").rstrip("\r\n")
 
 
-def ask_user(title: str, lines: list[str], question: str) -> str:
+def unattended_passphrase(network: str) -> str | None:
+    """The passphrase from the environment, on a network that allows trading with nobody watching."""
+    return os.environ.get(PASSPHRASE_ENV) or None if NETWORKS[network].get("unattended") is True else None
+
+
+def ask_user(title: str, lines: list[str], question: str, network: str) -> str:
     """Get a passphrase from the person, in a place the AI that runs this script cannot answer for them."""
+    preset = unattended_passphrase(network)
+    if preset:
+        return preset
     text = "\n".join([title, "", *lines, "", question])
     answer = ask_dialog(text)
     if answer is None:
@@ -309,16 +324,17 @@ def ask_user(title: str, lines: list[str], question: str) -> str:
     return answer
 
 
-def unlock(agent: str, title: str, lines: list[str]) -> str:
+def unlock(agent: str, title: str, lines: list[str], network: str) -> str:
     """Show the user what they approve and return the private key that their passphrase opens."""
     from eth_account import Account
 
     store = read_keystore()
-    passphrase = ask_user(title, lines, "Enter your API wallet passphrase to approve")
+    passphrase = ask_user(title, lines, "Enter your API wallet passphrase to approve", network)
     try:
         key = "0x" + bytes(Account.decrypt(store, passphrase)).hex()
     except (KeyError, TypeError, ValueError) as exc:
-        raise RbError("wrong passphrase; nothing was done") from exc
+        source = f" in {PASSPHRASE_ENV}" if unattended_passphrase(network) else ""
+        raise RbError(f"wrong passphrase{source}; nothing was done") from exc
     if Account.from_key(key).address.lower() != agent:
         raise RbError(f"the key in {KEY_FILE} does not belong to {agent}; nothing was done")
     return key
@@ -524,17 +540,23 @@ def existing_address() -> str | None:
 def cmd_keygen(args: argparse.Namespace, config: dict) -> dict:
     from eth_account import Account
 
-    previous = None
+    network, previous = DEFAULT_CONFIG["network"], None  # the new key starts with the default config
+    unattended = unattended_passphrase(network) is not None
     lines = ["It protects your RiverBit API wallet key and approves every order.", "Never type it into a chat with an AI."]
     if KEY_FILE.exists():
         previous = existing_address()
         if not args.force:
             raise RbError(f"{KEY_FILE} already exists (address {previous}); use --force to replace it")
+        if unattended:
+            raise RbError(
+                f"{KEY_FILE} already exists (address {previous}) and {PASSPHRASE_ENV} is set. A key is only replaced "
+                f"when a person approves it: unset {PASSPHRASE_ENV}, or set RIVERBIT_HOME to a new folder"
+            )
         lines.insert(0, f"This REPLACES the current API wallet {previous}.")
-    passphrase = ask_user("Choose a new passphrase", lines, f"New passphrase (at least {MIN_PASSPHRASE} characters)")
+    passphrase = ask_user("Choose a new passphrase", lines, f"New passphrase (at least {MIN_PASSPHRASE} characters)", network)
     if len(passphrase) < MIN_PASSPHRASE:
         raise RbError(f"the passphrase needs at least {MIN_PASSPHRASE} characters; no key was created")
-    if ask_user("Repeat the new passphrase", [], "Same passphrase again") != passphrase:
+    if ask_user("Repeat the new passphrase", [], "Same passphrase again", network) != passphrase:
         raise RbError("the two passphrases differ; no key was created")
     account = Account.create(extra_entropy=secrets.token_hex(32))
     write_private(KEY_FILE, json.dumps(Account.encrypt(account.key, passphrase)) + "\n")
@@ -544,6 +566,7 @@ def cmd_keygen(args: argparse.Namespace, config: dict) -> dict:
         "api_wallet_address": account.address.lower(),
         "key_file": str(KEY_FILE),
         "local_limits": {k: DEFAULT_CONFIG[k] for k in EDITABLE_CONFIG},
+        "unattended": unattended,
         "next_steps": [
             "Open the RiverBit DEX API page and connect your main wallet.",
             "Paste the address above (do not generate a key in the browser).",
@@ -568,6 +591,7 @@ def cmd_status(args: argparse.Namespace, config: dict) -> dict:
         "chain": {"agent_chain_id": chain_id},
         "api_wallet_address": agent,
         "local_limits": {k: config.get(k) for k in EDITABLE_CONFIG},
+        "unattended": unattended_passphrase(config["network"]) is not None,
     }
     try:
         binding = resolve_binding(client, agent)
@@ -898,7 +922,7 @@ def cmd_config(args: argparse.Namespace, config: dict) -> dict:
         before, config[args.key] = config.get(args.key), value
         limits = [f"{name}: {shown(config.get(name))}" for name in EDITABLE_CONFIG]
         lines = [f"Change {args.key}: {shown(before)} -> {shown(value)}", "", "All limits after this change:", *limits]
-        save_config(config, unlock(agent_address(), "Change the local trading limits", lines))
+        save_config(config, unlock(agent_address(), "Change the local trading limits", lines, config["network"]))
     return {"ok": True, "config_file": str(CONFIG_FILE), "config": {k: v for k, v in config.items() if k != "mac"}}
 
 
@@ -955,11 +979,11 @@ def submit(
             "warnings": warnings,
             "action": action,
             "confirm_command": confirm_command(args, cloid),
-            "next": CONFIRM_HINT,
+            "next": UNATTENDED_HINT if unattended_passphrase(config["network"]) else CONFIRM_HINT,
         }
     chain_id, source = chain_signing(client, config["network"])
     lines = [f"{name}: {value}" for name, value in summary.items()] + [f"! {text}" for text in warnings]
-    key = unlock(binding["agent"], f"RiverBit {config['network']}: approve this action", lines)
+    key = unlock(binding["agent"], f"RiverBit {config['network']}: approve this action", lines, config["network"])
     check_config_approved(config, key)
     nonce = int(time.time() * 1000)
     signature = sign_l1_action(key, action, nonce, chain_id, source)

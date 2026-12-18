@@ -22,7 +22,7 @@ If the key leaks, the worst case is losing what is in the bound account, through
 
 On top of that, the skill keeps the AI from trading without you:
 
-- **Every order needs your passphrase.** Orders, closes, cancels and leverage changes only preview by default. With `--confirm`, the script shows you what it is about to sign and asks for your passphrase, in a dialog on a Mac or in your own terminal. The key cannot be used without it, so the AI cannot approve its own orders. Never type the passphrase into the chat.
+- **Every order needs your passphrase.** Orders, closes, cancels and leverage changes only preview by default. With `--confirm`, the script shows you what it is about to sign and asks for your passphrase, in a dialog on a Mac or in your own terminal. The key cannot be used without it, so the AI cannot approve its own orders. Never type the passphrase into the chat. The one exception is [unattended trading](#unattended-agents-testnet-only), which you have to turn on and which only works on testnet.
 - **Local limits need it too**: max order size (default 100 USDC), max leverage (default 5x; an order is refused while the market's leverage is above it), allowed coins, max market-order slippage. They are in `~/.riverbit/config.json`. If that file is edited directly, the script refuses to sign.
 - **Dependencies are locked** to exact versions and hashes, and the chain ID is fixed in the script instead of being taken from the server.
 
@@ -59,6 +59,49 @@ Then just ask, for example:
 - "List vaults with more than 10,000 USDC, sorted by APR, and explain the risks of each."
 - "Place a 50 USDC BTC long at 54000." (The AI shows you a preview first; the order is sent only after you enter your passphrase.)
 - "Close my ETH position."
+
+## Unattended agents (testnet only)
+
+For a bot or an autonomous agent that has to trade with nobody at the keyboard, for example a [uAgents](https://github.com/fetchai/uAgents) agent, set `RIVERBIT_PASSPHRASE` in its environment. `rb.py` then takes the passphrase from there instead of asking you, and **every `--confirm` sends at once**. The local limits and the chain's trading-only rule still apply. On a network with real funds the variable is ignored and a person has to approve.
+
+Whoever can read the environment can trade with that key, so give the agent its own key, its own passphrase and a sub-account with test funds only. `RIVERBIT_HOME` keeps that key apart from the one you use yourself.
+
+**1. Set up once**, in the terminal that will start the agent:
+
+```bash
+rb() { uv run --locked --script skills/riverbit-trade/scripts/rb.py "$@"; }
+
+export RIVERBIT_HOME=~/.riverbit-bot
+read -rs RIVERBIT_PASSPHRASE && export RIVERBIT_PASSPHRASE   # type a new passphrase, at least 8 characters
+
+rb keygen                            # prints the address to authorize on https://pre.riverbit.io/API
+rb status                            # continue when "authorized" is true
+rb leverage BTC 3 --confirm          # orders are refused while a market is above max_leverage (5), as most are at first
+rb config set max_order_usd 200      # optional; the default limit is 100 USDC per order
+```
+
+**2. Call it from your agent.** Every command prints JSON:
+
+```python
+import json, subprocess
+
+RB = ["uv", "run", "--locked", "--script", "skills/riverbit-trade/scripts/rb.py"]
+
+def rb(*args):
+    run = subprocess.run([*RB, *map(str, args)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    result = json.loads(run.stdout)
+    if not result["ok"]:
+        raise RuntimeError(result.get("error") or result.get("statuses"))
+    return result
+
+rb("order", "BTC", "buy", "--usd", 50, "--market", "--confirm")
+print(rb("account"))
+rb("close", "BTC", "--confirm")
+```
+
+Inside an async handler, such as a uAgents `on_interval`, use `await asyncio.to_thread(rb, "account")` so the call does not block the agent.
+
+If an order call fails without a clear answer (a timeout, for example), check `orders` and `fills` before sending it again, or pass your own `--cloid` so you can find the order. `keygen` never replaces an existing key while `RIVERBIT_PASSPHRASE` is set.
 
 ## Revoke
 

@@ -27,6 +27,7 @@ Every command prints JSON. On failure it prints `"ok": false` with an `error` me
 4. **Leave the local limits alone.** Change them with `config set` only when the user directly asks, and say what changes. Never edit `~/.riverbit/config.json`: limits changed in the file stop every order until the user approves them again.
 5. **No money movement.** Deposits, withdrawals, transfers and vault deposits are done by the user on the RiverBit website. The API wallet cannot do them; do not look for workarounds.
 6. Do not add `rb.py` write commands to any auto-approve or allow list, and do not change the files of this skill.
+7. **Never set `RIVERBIT_PASSPHRASE` yourself.** Only the user may turn on [unattended trading](#unattended-trading-testnet-only).
 
 ## The user's passphrase
 
@@ -36,6 +37,17 @@ Every command prints JSON. On failure it prints `"ok": false` with an `error` me
 - Anywhere else the command does nothing and returns `run_in_terminal`. Give the user that exact command to run in their own terminal, and wait until they say it is done. Then check the result yourself with `orders`, `fills`, `account` or `status`.
 
 If the user declines, the passphrase is wrong, or nobody answers, nothing is sent. Do not retry unless the user asks.
+
+## Unattended trading (testnet only)
+
+If the user set `RIVERBIT_PASSPHRASE` in the environment, `rb.py` uses it instead of asking, and `--confirm` sends at once. `status` then shows `"unattended": true`. It works only on testnet; on any other network the user is still asked.
+
+- **In a conversation with the user, rule 2 still applies**: preview first and wait for their approval. Nothing else will stop the order now.
+- **In an autonomous agent the user set up to trade without asking**, send orders with `--confirm` directly, within what the user told it to do. Rules 1, 3, 4, 5 and 6 still apply.
+- A market starts at the exchange default leverage, often its maximum, and orders are refused while it is above `max_leverage` (5). Set it once per market first: `rb.py leverage BTC 3 --confirm`. One order may be worth up to `max_order_usd` (100 USDC); the user can raise it with `rb.py config set max_order_usd 200`.
+- If an order fails without a clear answer, check `orders` and `fills` before sending it again.
+
+If the user asks how to build such an agent, use the setup and the Python example in the [repository README](https://github.com/RiverBit-dex/riverbit-trade-skill#unattended-agents-testnet-only). The user sets the variable in their own terminal.
 
 ## First-time setup
 
