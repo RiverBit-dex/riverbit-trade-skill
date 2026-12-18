@@ -34,6 +34,7 @@ def load_rb(home: str | None = None):
     return module
 
 
+os.environ.pop("RIVERBIT_PASSPHRASE", None)  # the tests decide when trading is unattended
 rb = load_rb()
 
 
@@ -460,6 +461,56 @@ class ApprovalTest(HomeTest):
         self.answers = [PASSPHRASE]
         self.assertIn("does not belong to", self.confirm()["error"])
         self.assertEqual(self.client.sent, [])
+
+    def unattended(self, passphrase=PASSPHRASE):
+        patch = mock.patch.dict(os.environ, {"RIVERBIT_PASSPHRASE": passphrase})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_unattended_testnet_trades_without_asking_but_keeps_the_limits(self):
+        self.unattended()
+        preview = self.run_main("order", "BTC", "buy", "--size", "0.001", "--price", "50000")
+        self.assertTrue(preview["preview"])
+        self.assertIn("asks nobody", preview["next"])
+        self.assertIn("max_order_usd", self.run_main("order", "BTC", "buy", "--size", "0.01", "--price", "50000", "--confirm")["error"])
+        self.assertEqual(self.client.sent, [])
+        self.assertTrue(self.confirm()["sent"])
+        self.assertTrue(self.run_main("leverage", "BTC", "3", "--confirm")["sent"])
+        self.assertEqual(self.run_main("config", "set", "max_order_usd", "500")["config"]["max_order_usd"], "500")
+        self.assertTrue(self.run_main("order", "BTC", "buy", "--size", "0.005", "--price", "50000", "--confirm")["sent"])
+        self.assertEqual(self.asked, [])
+
+    def test_unattended_with_the_wrong_passphrase_sends_nothing(self):
+        self.unattended("not the passphrase")
+        result = self.confirm()
+        self.assertIn("RIVERBIT_PASSPHRASE", result["error"])
+        self.assertNotIn("not the passphrase", json.dumps(result))
+        self.assertEqual((self.client.sent, self.asked), ([], []))
+
+    def test_network_not_marked_unattended_still_asks_the_person(self):
+        self.unattended()
+        real = {name: value for name, value in self.rb.NETWORKS["testnet"].items() if name != "unattended"}
+        self.rb.NETWORKS["real-funds"] = real
+        self.rb.save_config({**self.rb.DEFAULT_CONFIG, "network": "real-funds"}, self.key)
+        self.assertIn("run_in_terminal", self.confirm())
+        self.assertIn("run_in_terminal", self.run_main("config", "set", "max_order_usd", "500"))
+        self.assertEqual(len(self.asked), 2)
+        self.assertEqual(self.client.sent, [])
+        # Pointing the file back at testnet does not help: the approved limits include the network.
+        self.rb.CONFIG_FILE.write_text(self.rb.CONFIG_FILE.read_text().replace("real-funds", "testnet"))
+        self.assertIn("were not set with", self.confirm()["error"])
+        self.assertEqual(self.client.sent, [])
+
+    def test_unattended_keygen_creates_a_key_but_never_replaces_one(self):
+        self.unattended()
+        before = self.rb.KEY_FILE.read_text()
+        self.assertIn("already exists", self.run_main("keygen", "--force")["error"])
+        self.assertEqual(self.rb.KEY_FILE.read_text(), before)
+        self.rb.KEY_FILE.unlink()
+        result = self.run_main("keygen")
+        self.assertEqual((result["ok"], result["unattended"], self.asked), (True, True, []))
+        self.assertNotIn(PASSPHRASE, json.dumps(result) + "".join(f.read_text() for f in self.rb.HOME.iterdir()))
+        self.assertTrue(self.confirm()["sent"])
 
 
 if __name__ == "__main__":
