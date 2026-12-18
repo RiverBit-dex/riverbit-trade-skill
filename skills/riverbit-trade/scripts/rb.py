@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.9"
-# dependencies = ["eth-account>=0.10", "msgpack>=1.0"]
+# requires-python = ">=3.10"
+# dependencies = ["eth-account==0.14.0", "msgpack==1.2.4"]
+#
+# [tool.uv]
+# exclude-newer = "2026-12-04T00:00:00Z"
 # ///
 """RiverBit DEX helper for AI agents: read market and account data, and trade with
 an API wallet that the user created and authorized themselves.
 
-The API wallet private key is generated here and stored in ~/.riverbit/agent-key
-(mode 600). This script never prints it. Every write command only previews what
-it would send unless --confirm is given.
+The API wallet private key is generated here and stored in ~/.riverbit/agent-key,
+encrypted with a passphrase only the user knows. This script never prints it.
+Every write command only previews what it would send unless --confirm is given,
+and --confirm then asks the user for that passphrase in a macOS dialog or in the
+user's own terminal, so an AI cannot approve its own orders.
 
 Run `rb.py --help` or `rb.py <command> --help`. All output is JSON on stdout;
 on failure the JSON has "ok": false and the exit code is 1.
@@ -17,11 +22,14 @@ on failure the JSON has "ok": false and the exit code is 1.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import secrets
 import shlex
+import signal
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
@@ -30,7 +38,10 @@ from datetime import datetime, timezone
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
-NETWORKS = {"testnet": "https://pre-api.riverbit.io"}
+# The signing identity is pinned here and only compared with what the server reports. A server that could choose
+# the chain ID could collect signatures that are valid on another chain. A chain reset needs a new release.
+NETWORKS = {"testnet": {"url": "https://pre-api.riverbit.io", "agent_chain_id": 12589, "source": "b"}}
+SCRIPT = Path(__file__).resolve()
 HOME = Path(os.environ.get("RIVERBIT_HOME", "~/.riverbit")).expanduser()
 KEY_FILE = HOME / "agent-key"
 CONFIG_FILE = HOME / "config.json"
@@ -42,6 +53,9 @@ DEFAULT_CONFIG = {
     "max_slippage_pct": "5",
 }
 EDITABLE_CONFIG = ("max_order_usd", "max_leverage", "allowed_coins", "max_slippage_pct")
+CONFIG_MAC_DOMAIN = b"riverbit-trade-skill config v1"
+MIN_PASSPHRASE = 8
+APPROVAL_SECONDS = 100  # below the 2-minute command limit of common AI tools
 TIMEOUT_SECONDS = 15
 ZERO_ADDRESS = "0x" + "0" * 40
 MAX_PRICE_DECIMALS = 6
@@ -63,12 +77,22 @@ VAULT_ANSWER_RULES = (
 CONFIRM_HINT = (
     "Nothing was sent. Show this preview to the user. Only if they approve this exact "
     "action in the conversation, run confirm_command: the same command plus --confirm "
-    "(orders also reuse this preview's cloid, so the approved order is the one sent)."
+    "(orders also reuse this preview's cloid, so the approved order is the one sent). "
+    "It then asks the user for their passphrase outside this conversation; never ask for it yourself."
 )
+DIALOG_SCRIPT = """on run argv
+  set answer to display dialog (item 1 of argv) with title "RiverBit" default answer "" hidden answer true buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" giving up after ((item 2 of argv) as integer)
+  if gave up of answer then return "timeout"
+  return "ok:" & text returned of answer
+end run"""
 
 
 class RbError(Exception):
     """An error the user or the agent can act on; printed as JSON."""
+
+
+class NeedsUser(RbError):
+    """The passphrase prompt has nowhere to appear; the user must run the command in their own terminal."""
 
 
 # ---------------------------------------------------------------- output
@@ -163,35 +187,141 @@ def load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
             config.update(json.loads(CONFIG_FILE.read_text()))
-        except (OSError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             raise RbError(f"cannot read {CONFIG_FILE}: {exc}") from exc
     if config["network"] not in NETWORKS:
         raise RbError(f"unknown network {config['network']!r}; supported: {', '.join(NETWORKS)}")
     return config
 
 
-def save_config(config: dict) -> None:
+def config_mac(config: dict, key: str) -> str:
+    """Ties the limits to the API wallet key, so only someone who can unlock the key can change them."""
+    fields = {name: config.get(name) for name in ("network", *EDITABLE_CONFIG)}
+    secret = hmac.digest(bytes.fromhex(key[2:]), CONFIG_MAC_DOMAIN, "sha256")
+    return hmac.new(secret, json.dumps(fields, sort_keys=True).encode(), "sha256").hexdigest()
+
+
+def save_config(config: dict, key: str) -> None:
+    write_private(CONFIG_FILE, json.dumps({**config, "mac": config_mac(config, key)}, indent=2) + "\n")
+
+
+def check_config_approved(config: dict, key: str) -> None:
+    if not hmac.compare_digest(str(config.get("mac")), config_mac(config, key)):
+        raise RbError(
+            f"the limits in {CONFIG_FILE} were not set with `rb.py config set`, so nothing was sent. "
+            "Show them to the user with `rb.py config show`; `rb.py config set KEY VALUE` approves them again"
+        )
+
+
+def write_private(path: Path, text: str) -> None:
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(config, indent=2) + "\n")
-    CONFIG_FILE.chmod(0o600)
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+    os.replace(temporary, path)
 
 
-def load_key() -> str:
+def read_keystore() -> dict:
     if not KEY_FILE.exists():
         raise RbError(f"no API wallet key yet; run `rb.py keygen` first (expected {KEY_FILE})")
     mode = stat.S_IMODE(KEY_FILE.stat().st_mode)
     if mode & 0o077:
         raise RbError(f"{KEY_FILE} is readable by other users (mode {oct(mode)}); run: chmod 600 {KEY_FILE}")
-    key = KEY_FILE.read_text().strip()
-    if not (key.startswith("0x") and len(key) == 66):
-        raise RbError(f"{KEY_FILE} does not hold a 32-byte hex private key")
-    return key
+    try:
+        store = json.loads(KEY_FILE.read_text())
+    except ValueError:
+        store = None
+    if not (isinstance(store, dict) and isinstance(store.get("address"), str) and isinstance(store.get("crypto"), dict)):
+        raise RbError(
+            f"{KEY_FILE} is not a passphrase-protected key (older versions stored it unprotected). "
+            "Run `rb.py keygen --force`, authorize the new address and remove the old API wallet"
+        )
+    return store
 
 
 def agent_address() -> str:
+    return "0x" + read_keystore()["address"].lower().removeprefix("0x")
+
+
+# ---------------------------------------------------------------- the user's approval
+
+
+def ask_dialog(text: str) -> str | None:
+    """Ask in a macOS dialog; None when there is no desktop to show it on."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        run = subprocess.run(
+            ["/usr/bin/osascript", "-e", DIALOG_SCRIPT, text, str(APPROVAL_SECONDS)], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
+    if run.returncode == 0:
+        answer = run.stdout.removesuffix("\n")
+        if answer == "timeout":
+            raise RbError("nobody answered the passphrase dialog; nothing was done")
+        return answer.removeprefix("ok:")
+    if "-128" in run.stderr:
+        raise RbError("the user declined in the dialog; nothing was done")
+    return None
+
+
+def ask_terminal(text: str) -> str | None:
+    """Ask on the controlling terminal with echo off; None when there is none, as in most AI tools."""
+    try:
+        import termios
+
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except (ImportError, OSError):
+        return None
+
+    def give_up(signum: int, frame: object) -> None:
+        raise RbError("nobody answered the passphrase prompt; nothing was done")
+
+    saved = termios.tcgetattr(fd)
+    silent = [*saved[:3], saved[3] & ~termios.ECHO, *saved[4:]]
+    previous = signal.signal(signal.SIGALRM, give_up)
+    try:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, silent)
+        os.write(fd, f"\n{text}: ".encode())
+        signal.alarm(APPROVAL_SECONDS)
+        answer = os.read(fd, 4096)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+        os.write(fd, b"\n")
+        os.close(fd)
+    return answer.decode(errors="replace").rstrip("\r\n")
+
+
+def ask_user(title: str, lines: list[str], question: str) -> str:
+    """Get a passphrase from the person, in a place the AI that runs this script cannot answer for them."""
+    text = "\n".join([title, "", *lines, "", question])
+    answer = ask_dialog(text)
+    if answer is None:
+        answer = ask_terminal(text)
+    if answer is None:
+        raise NeedsUser("this needs the user's passphrase and there is no place to ask for it here; nothing was done")
+    if not answer:
+        raise RbError("no passphrase was entered; nothing was done")
+    return answer
+
+
+def unlock(agent: str, title: str, lines: list[str]) -> str:
+    """Show the user what they approve and return the private key that their passphrase opens."""
     from eth_account import Account
 
-    return Account.from_key(load_key()).address.lower()
+    store = read_keystore()
+    passphrase = ask_user(title, lines, "Enter your API wallet passphrase to approve")
+    try:
+        key = "0x" + bytes(Account.decrypt(store, passphrase)).hex()
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RbError("wrong passphrase; nothing was done") from exc
+    if Account.from_key(key).address.lower() != agent:
+        raise RbError(f"the key in {KEY_FILE} does not belong to {agent}; nothing was done")
+    return key
 
 
 # ---------------------------------------------------------------- HTTP
@@ -272,7 +402,7 @@ def normalize_coin(coin: str) -> str:
 
 
 def client_for(config: dict) -> Client:
-    return Client(NETWORKS[config["network"]])
+    return Client(NETWORKS[config["network"]]["url"])
 
 
 # ---------------------------------------------------------------- signing
@@ -298,7 +428,7 @@ def sign_l1_action(
     action: dict,
     nonce: int,
     chain_id: int,
-    is_mainnet: bool,
+    source: str,
     vault_address: str | None = None,
     expires_after: int | None = None,
 ) -> dict:
@@ -318,7 +448,7 @@ def sign_l1_action(
         },
         "primaryType": "Agent",
         "message": {
-            "source": "a" if is_mainnet else "b",
+            "source": source,
             "connectionId": action_hash(action, nonce, vault_address, expires_after),
         },
     }
@@ -326,14 +456,17 @@ def sign_l1_action(
     return {"r": f"0x{signed.r:064x}", "s": f"0x{signed.s:064x}", "v": signed.v}
 
 
-def chain_signing(client: Client, network: str) -> tuple[int, bool]:
+def chain_signing(client: Client, network: str) -> tuple[int, str]:
+    """The pinned chain ID and source to sign with, after checking that the server is on that chain."""
+    pinned = NETWORKS[network]
     identity = client.info({"type": "chainIdentity"})
-    if not isinstance(identity, dict) or not isinstance(identity.get("agentChainId"), int):
-        raise RbError("unexpected chainIdentity reply")
-    is_mainnet = identity.get("userSignatureNetwork") == "Mainnet"
-    if network == "testnet" and is_mainnet:
-        raise RbError("the testnet endpoint reports a mainnet chain; refusing to sign")
-    return identity["agentChainId"], is_mainnet
+    reported = identity.get("agentChainId") if isinstance(identity, dict) else None
+    if reported != pinned["agent_chain_id"]:
+        raise RbError(
+            f"the server reports chain ID {reported!r}, but this version signs only for {network} "
+            f"({pinned['agent_chain_id']}); nothing was sent. Check for a new version of the skill"
+        )
+    return pinned["agent_chain_id"], pinned["source"]
 
 
 # ---------------------------------------------------------------- binding
@@ -377,26 +510,40 @@ def binding_warnings(binding: dict) -> list[str]:
 # ---------------------------------------------------------------- read commands
 
 
+def existing_address() -> str | None:
+    """Address of the key being replaced, also when an older version stored it unprotected."""
+    from eth_account import Account
+
+    try:
+        return agent_address()
+    except RbError:
+        text = KEY_FILE.read_text().strip()
+        return Account.from_key(text).address.lower() if text.startswith("0x") and len(text) == 66 else None
+
+
 def cmd_keygen(args: argparse.Namespace, config: dict) -> dict:
     from eth_account import Account
 
     previous = None
+    lines = ["It protects your RiverBit API wallet key and approves every order.", "Never type it into a chat with an AI."]
     if KEY_FILE.exists():
+        previous = existing_address()
         if not args.force:
-            raise RbError(f"{KEY_FILE} already exists (address {agent_address()}); use --force to replace it")
-        previous = agent_address()
-        KEY_FILE.unlink()
-    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+            raise RbError(f"{KEY_FILE} already exists (address {previous}); use --force to replace it")
+        lines.insert(0, f"This REPLACES the current API wallet {previous}.")
+    passphrase = ask_user("Choose a new passphrase", lines, f"New passphrase (at least {MIN_PASSPHRASE} characters)")
+    if len(passphrase) < MIN_PASSPHRASE:
+        raise RbError(f"the passphrase needs at least {MIN_PASSPHRASE} characters; no key was created")
+    if ask_user("Repeat the new passphrase", [], "Same passphrase again") != passphrase:
+        raise RbError("the two passphrases differ; no key was created")
     account = Account.create(extra_entropy=secrets.token_hex(32))
-    fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write("0x" + bytes(account.key).hex() + "\n")
-    if not CONFIG_FILE.exists():
-        save_config(dict(DEFAULT_CONFIG))
+    write_private(KEY_FILE, json.dumps(Account.encrypt(account.key, passphrase)) + "\n")
+    save_config(dict(DEFAULT_CONFIG), "0x" + bytes(account.key).hex())
     result = {
         "ok": True,
         "api_wallet_address": account.address.lower(),
         "key_file": str(KEY_FILE),
+        "local_limits": {k: DEFAULT_CONFIG[k] for k in EDITABLE_CONFIG},
         "next_steps": [
             "Open the RiverBit DEX API page and connect your main wallet.",
             "Paste the address above (do not generate a key in the browser).",
@@ -412,13 +559,13 @@ def cmd_keygen(args: argparse.Namespace, config: dict) -> dict:
 
 def cmd_status(args: argparse.Namespace, config: dict) -> dict:
     client = client_for(config)
-    chain_id, is_mainnet = chain_signing(client, config["network"])
+    chain_id, _ = chain_signing(client, config["network"])
     agent = agent_address()
     result: dict = {
         "ok": True,
         "network": config["network"],
         "api_url": client.base_url,
-        "chain": {"agent_chain_id": chain_id, "mainnet": is_mainnet},
+        "chain": {"agent_chain_id": chain_id},
         "api_wallet_address": agent,
         "local_limits": {k: config.get(k) for k in EDITABLE_CONFIG},
     }
@@ -748,9 +895,15 @@ def cmd_config(args: argparse.Namespace, config: dict) -> dict:
             value = wire(dec(args.value, args.key))
             if dec(value) <= 0:
                 raise RbError(f"{args.key} must be positive")
-        config[args.key] = value
-        save_config(config)
-    return {"ok": True, "config_file": str(CONFIG_FILE), "config": config}
+        before, config[args.key] = config.get(args.key), value
+        limits = [f"{name}: {shown(config.get(name))}" for name in EDITABLE_CONFIG]
+        lines = [f"Change {args.key}: {shown(before)} -> {shown(value)}", "", "All limits after this change:", *limits]
+        save_config(config, unlock(agent_address(), "Change the local trading limits", lines))
+    return {"ok": True, "config_file": str(CONFIG_FILE), "config": {k: v for k, v in config.items() if k != "mac"}}
+
+
+def shown(value: object) -> str:
+    return "all" if value is None else ", ".join(value) if isinstance(value, list) else str(value)
 
 
 # ---------------------------------------------------------------- write commands
@@ -781,23 +934,35 @@ def confirm_command(args: argparse.Namespace, cloid: str | None = None) -> str |
     return "rb.py " + shlex.join([*kept, "--confirm"])
 
 
-def submit(client: Client, config: dict, action: dict, summary: dict, args: argparse.Namespace, cloid: str | None = None) -> dict:
-    """Preview, or sign and send, one L1 action for the bound account."""
+def submit(
+    client: Client,
+    config: dict,
+    action: dict,
+    summary: dict,
+    args: argparse.Namespace,
+    cloid: str | None = None,
+    warnings: list[str] | None = None,
+) -> dict:
+    """Preview, or ask the user, sign and send, one L1 action for the bound account."""
     binding = resolve_binding(client, agent_address())
     summary = {"account": binding["bound_account"], "account_kind": binding["bound_kind"], **summary}
+    warnings = [*(warnings or []), *binding_warnings(binding)]
     if not args.confirm:
         return {
             "ok": True,
             "preview": True,
             "would_do": summary,
-            "warnings": binding_warnings(binding),
+            "warnings": warnings,
             "action": action,
             "confirm_command": confirm_command(args, cloid),
             "next": CONFIRM_HINT,
         }
-    chain_id, is_mainnet = chain_signing(client, config["network"])
+    chain_id, source = chain_signing(client, config["network"])
+    lines = [f"{name}: {value}" for name, value in summary.items()] + [f"! {text}" for text in warnings]
+    key = unlock(binding["agent"], f"RiverBit {config['network']}: approve this action", lines)
+    check_config_approved(config, key)
     nonce = int(time.time() * 1000)
-    signature = sign_l1_action(load_key(), action, nonce, chain_id, is_mainnet)
+    signature = sign_l1_action(key, action, nonce, chain_id, source)
     reply = client.exchange({"action": action, "nonce": nonce, "signature": signature})
     ok = isinstance(reply, dict) and reply.get("status") == "ok"
     statuses = []
@@ -806,6 +971,17 @@ def submit(client: Client, config: dict, action: dict, summary: dict, args: argp
         statuses = data.get("statuses") or []
         ok = not any(isinstance(s, dict) and "error" in s for s in statuses)
     return {"ok": ok, "sent": True, "did": summary, "statuses": statuses, "reply": reply}
+
+
+def value_prices(is_buy: bool, limit: Decimal, market: Decimal) -> tuple[Decimal, Decimal]:
+    """(expected, highest) price per coin that an order can trade at.
+
+    An order that crosses the market fills at the market price, not at its limit. A sell priced far below the market
+    is therefore worth the market price; a buy priced above it can cost up to its limit.
+    """
+    crosses = limit >= market if is_buy else limit <= market
+    expected = market if crosses else limit
+    return expected, max(expected, limit)
 
 
 def cmd_order(args: argparse.Namespace, config: dict) -> dict:
@@ -820,21 +996,28 @@ def cmd_order(args: argparse.Namespace, config: dict) -> dict:
     if not args.reduce_only:
         check_coin_allowed(config, coin)
 
+    market = client.reference_price(coin, asset)
+    warnings = []
     if args.market:
         slippage = dec(args.slippage_pct, "--slippage-pct")
         if not (0 < slippage <= dec(config["max_slippage_pct"])):
             raise RbError(f"--slippage-pct must be in (0, {config['max_slippage_pct']}] (local limit)")
-        reference = client.reference_price(coin, asset)
         factor = 1 + slippage / 100 if is_buy else 1 - slippage / 100
-        price = round_price(reference * factor, sz_decimals)
+        price = round_price(market * factor, sz_decimals)
         tif = "Ioc"
     else:
         price = dec(args.price, "--price")
         problem = price_problem(price, sz_decimals)
         if problem:
             raise RbError(f"{problem}; nearest valid price: {wire(round_price(price, sz_decimals))}")
-        reference = price
         tif = {"gtc": "Gtc", "ioc": "Ioc", "alo": "Alo"}[args.tif]
+        if tif != "Alo" and (price > market if is_buy else price < market):
+            gap = money(abs(price - market) / market * 100)
+            warnings.append(
+                f"The limit price is {gap}% {'above' if is_buy else 'below'} the market price {wire(market)}: "
+                f"this trades immediately and accepts any price {'up' if is_buy else 'down'} to {wire(price)}."
+            )
+    expected, highest = value_prices(is_buy, price, market)
 
     if (args.size is None) == (args.usd is None):
         raise RbError("give exactly one of --size (in coins) or --usd (notional in USDC)")
@@ -843,14 +1026,14 @@ def cmd_order(args: argparse.Namespace, config: dict) -> dict:
         if decimals_of(size) > sz_decimals:
             raise RbError(f"--size may have at most {sz_decimals} decimals for {coin}")
     else:
-        size = floor_size(dec(args.usd, "--usd") / reference, sz_decimals)
+        size = floor_size(dec(args.usd, "--usd") / highest, sz_decimals)
     if size <= 0:
         raise RbError("order size rounds to zero")
 
-    notional = size * reference
-    if not args.reduce_only and notional > dec(config["max_order_usd"]):
+    notional, most = size * expected, size * highest
+    if not args.reduce_only and most > dec(config["max_order_usd"]):
         raise RbError(
-            f"about {money(notional)} USDC is above max_order_usd {config['max_order_usd']} (local limit in {CONFIG_FILE})"
+            f"up to {money(most)} USDC is above max_order_usd {config['max_order_usd']} (local limit in {CONFIG_FILE})"
         )
     leverage_note = None
     if not args.reduce_only:
@@ -878,9 +1061,11 @@ def cmd_order(args: argparse.Namespace, config: dict) -> dict:
         "approx_notional_usd": money(notional),
         "cloid": cloid,
     }
+    if most != notional:
+        summary["max_notional_usd"] = money(most)
     if leverage_note:
         summary["leverage"] = leverage_note
-    return submit(client, config, action, summary, args, cloid)
+    return submit(client, config, action, summary, args, cloid, warnings)
 
 
 def cmd_close(args: argparse.Namespace, config: dict) -> dict:
@@ -1026,7 +1211,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("coin")
     p.add_argument("side", choices=("buy", "sell"))
     p.add_argument("--size", help="size in coins")
-    p.add_argument("--usd", help="notional in USDC; converted to size at the order or reference price")
+    p.add_argument("--usd", help="the most the order may be worth in USDC; converted to size")
     p.add_argument("--price", help="limit price")
     p.add_argument("--market", action="store_true", help="market order (IOC limit at reference price ± slippage)")
     p.add_argument("--slippage-pct", default="1")
@@ -1069,10 +1254,16 @@ def main(argv: list[str] | None = None) -> None:
         if args.command == "config" and args.action == "set" and not (args.key and args.value is not None):
             raise RbError("usage: rb.py config set <key> <value>")
         emit(args.func(args, config))
+    except NeedsUser as exc:
+        home = f"RIVERBIT_HOME={shlex.quote(str(HOME))} " if "RIVERBIT_HOME" in os.environ else ""
+        command = f"{home}uv run --locked --script {shlex.quote(str(SCRIPT))} {shlex.join(argv)}"
+        fail(str(exc), run_in_terminal=command, next="Ask the user to run run_in_terminal in their own terminal and tell you when it is done.")
     except RbError as exc:
         fail(str(exc))
+    except KeyboardInterrupt:
+        fail("cancelled")
     except ImportError as exc:
-        fail(f"missing dependency ({exc.name}); run with `uv run rb.py ...` or `python3 -m pip install eth-account msgpack`")
+        fail(f"missing dependency ({exc.name}); run with `uv run --locked --script rb.py ...`, or install requirements.txt as README.md describes")
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         fail(f"unexpected reply from the RiverBit API or bad input: {exc!r}")
 
